@@ -23,6 +23,7 @@ import {
   type AgentSessionsRemoveSessionArtifactResponse,
   type AgentSessionUpdate,
   type ApiError,
+  type ApprovalStatus,
   agentSessionsCancelSession,
   agentSessionsCreateSession,
   agentSessionsDeleteSession,
@@ -650,6 +651,9 @@ export type ApprovalCard = {
   tool_call_id: string
   tool_name: string
   args?: unknown
+  status?: ApprovalStatus
+  decision?: boolean | Record<string, unknown> | null
+  reason?: string | null
 }
 
 /**
