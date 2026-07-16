@@ -1,0 +1,37 @@
+type: action
+definition:
+  name: send_message
+  namespace: tools.plivo
+  title: Send message
+  description: Send an SMS message with Plivo.
+  display_group: Plivo
+  doc_url: https://www.plivo.com/docs/messaging/api/message
+  secrets:
+    - name: plivo
+      keys:
+        - PLIVO_AUTH_ID
+        - PLIVO_AUTH_TOKEN
+  expects:
+    src:
+      type: str
+      description: Sender ID. A Plivo phone number, short code, or (where permitted) alphanumeric sender ID.
+    dst:
+      type: str
+      description: Destination phone number in E.164 format. Send to multiple recipients by joining numbers with `<`.
+    text:
+      type: str
+      description: Message body.
+  steps:
+    - ref: send_message
+      action: core.http_request
+      args:
+        url: https://api.plivo.com/v1/Account/${{ SECRETS.plivo.PLIVO_AUTH_ID }}/Message/
+        method: POST
+        auth:
+          username: ${{ SECRETS.plivo.PLIVO_AUTH_ID }}
+          password: ${{ SECRETS.plivo.PLIVO_AUTH_TOKEN }}
+        payload:
+          src: ${{ inputs.src }}
+          dst: ${{ inputs.dst }}
+          text: ${{ inputs.text }}
+  returns: ${{ steps.send_message.result.data }}
