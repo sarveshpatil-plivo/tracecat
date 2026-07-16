@@ -1,0 +1,37 @@
+type: action
+definition:
+  name: make_call
+  namespace: tools.plivo
+  title: Make call
+  description: Make an outbound phone call with Plivo.
+  display_group: Plivo
+  doc_url: https://www.plivo.com/docs/voice/api/call
+  secrets:
+    - name: plivo
+      keys:
+        - PLIVO_AUTH_ID
+        - PLIVO_AUTH_TOKEN
+  expects:
+    from:
+      type: str
+      description: Caller ID. A Plivo phone number in E.164 format.
+    to:
+      type: str
+      description: Destination phone number in E.164 format.
+    answer_url:
+      type: str
+      description: Publicly accessible URL that returns Plivo answer XML (e.g. a `<Speak>` element) when the call is answered.
+  steps:
+    - ref: make_call
+      action: core.http_request
+      args:
+        url: https://api.plivo.com/v1/Account/${{ SECRETS.plivo.PLIVO_AUTH_ID }}/Call/
+        method: POST
+        auth:
+          username: ${{ SECRETS.plivo.PLIVO_AUTH_ID }}
+          password: ${{ SECRETS.plivo.PLIVO_AUTH_TOKEN }}
+        payload:
+          from: ${{ inputs.from }}
+          to: ${{ inputs.to }}
+          answer_url: ${{ inputs.answer_url }}
+  returns: ${{ steps.make_call.result.data }}
