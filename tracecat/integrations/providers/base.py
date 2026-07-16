@@ -140,6 +140,28 @@ def oauth_authorization_server_metadata_urls(issuer: str) -> list[str]:
     return urls
 
 
+def build_dcr_payload(
+    *,
+    client_name: str,
+    redirect_uris: list[str],
+    token_endpoint_auth_method: str | None = None,
+) -> dict[str, Any]:
+    """Build the RFC 7591 dynamic client registration request payload.
+
+    Advertise ``refresh_token`` so the AS mints refresh-capable clients (MCP
+    spec: clients SHOULD include ``refresh_token`` in ``grant_types``).
+    """
+    payload: dict[str, Any] = {
+        "client_name": client_name,
+        "redirect_uris": redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+    }
+    if token_endpoint_auth_method:
+        payload["token_endpoint_auth_method"] = token_endpoint_auth_method
+    return payload
+
+
 def _is_disallowed_oauth_address(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> bool:
@@ -415,18 +437,12 @@ class BaseOAuthProvider(ABC):
         if not self._registration_endpoint:
             raise ValueError("Dynamic registration endpoint is not available")
 
-        registration_payload = {
-            "client_name": self.metadata.name,
-            "redirect_uris": [self.__class__.redirect_uri()],  # pyright: ignore[reportAttributeAccessIssue]
-            "grant_types": ["authorization_code"],
-            "response_types": ["code"],
-        }
-
         registration_auth_method = self._dynamic_registration_auth_method()
-        if registration_auth_method:
-            registration_payload["token_endpoint_auth_method"] = (
-                registration_auth_method
-            )
+        registration_payload = build_dcr_payload(
+            client_name=self.metadata.name,
+            redirect_uris=[self.__class__.redirect_uri()],  # pyright: ignore[reportAttributeAccessIssue]
+            token_endpoint_auth_method=registration_auth_method,
+        )
 
         try:
             registration_response = asyncio.run(
@@ -1110,16 +1126,11 @@ class MCPAuthProvider(BaseMCPProvider, AuthorizationCodeOAuthProvider):
     ) -> DynamicRegistrationResult:
         """Execute dynamic registration without blocking the event loop."""
 
-        registration_payload = {
-            "client_name": cls.metadata.name,
-            "redirect_uris": [cls.redirect_uri()],
-            "grant_types": ["authorization_code"],
-            "response_types": ["code"],
-        }
-        if registration_auth_method:
-            registration_payload["token_endpoint_auth_method"] = (
-                registration_auth_method
-            )
+        registration_payload = build_dcr_payload(
+            client_name=cls.metadata.name,
+            redirect_uris=[cls.redirect_uri()],
+            token_endpoint_auth_method=registration_auth_method,
+        )
 
         logger_instance.info(
             "Attempting dynamic client registration",

@@ -59,6 +59,7 @@ from tracecat.integrations.providers.base import (
     DynamicRegistrationResult,
     MCPAuthProvider,
     OAuthDiscoveryResult,
+    build_dcr_payload,
 )
 from tracecat.integrations.providers.runreveal.mcp import RunRevealMCPProvider
 from tracecat.integrations.providers.sentry.mcp import SentryMCPProvider
@@ -3626,6 +3627,279 @@ class TestMCPProviderOAuth:
 
         assert endpoints.resource == "https://mcp.app.wiz.io/"
 
+    async def test_generic_mcp_discovery_captures_scopes_supported(
+        self,
+        integration_service: IntegrationService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Discovery carries the AS metadata scopes_supported onto endpoints."""
+        docs = {
+            "https://mcp.example.com/.well-known/oauth-protected-resource": None,
+            "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": None,
+            "https://mcp.example.com/.well-known/oauth-authorization-server": {
+                "authorization_endpoint": "https://mcp.example.com/oauth/authorize",
+                "token_endpoint": "https://mcp.example.com/oauth/token",
+                "registration_endpoint": "https://mcp.example.com/oauth/register",
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": ["read", "offline_access", 42],
+            },
+        }
+
+        async def fake_fetch(url: str) -> OAuthServerMetadata | None:
+            return OAuthServerMetadata.from_json(docs[url])
+
+        monkeypatch.setattr(integration_service, "_fetch_oauth_json", fake_fetch)
+
+        endpoints = await integration_service._discover_mcp_oauth_endpoints(
+            server_uri="https://mcp.example.com/mcp",
+        )
+
+        # Malformed non-string entries are dropped by the metadata validator.
+        assert endpoints.scopes_supported == ["read", "offline_access"]
+
+    async def test_resolve_mcp_static_endpoints_have_empty_scopes_supported(
+        self,
+        integration_service: IntegrationService,
+    ) -> None:
+        """The static-endpoint branch does not discover scopes_supported."""
+        provider_config = integration_service_module.ProviderConfig(
+            authorization_endpoint="https://auth.example.test/oauth/authorize",
+            token_endpoint="https://auth.example.test/oauth/token",
+        )
+
+        endpoints = await integration_service._resolve_mcp_oauth_endpoints(
+            server_uri="https://mcp.example.test/mcp",
+            provider_config=provider_config,
+        )
+
+        assert endpoints.scopes_supported == []
+
+    def test_mcp_requested_scopes_adds_offline_access_when_advertised(self) -> None:
+        """offline_access is added only when the AS advertises it, without dupes."""
+        requested = IntegrationService._mcp_requested_scopes
+        assert requested(
+            scopes=["read"], scopes_supported=["read", "offline_access"]
+        ) == ["read", "offline_access"]
+        assert requested(scopes=["read"], scopes_supported=["read"]) == ["read"]
+        assert requested(scopes=None, scopes_supported=["offline_access"]) == [
+            "offline_access"
+        ]
+        # No duplicate when already present.
+        assert requested(
+            scopes=["offline_access"], scopes_supported=["offline_access"]
+        ) == ["offline_access"]
+        # Empty when nothing configured and nothing advertised.
+        assert requested(scopes=None, scopes_supported=[]) == []
+
+    async def test_mcp_dcr_payload_advertises_refresh_token_grant(
+        self,
+        integration_service: IntegrationService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Custom MCP DCR requests both grant types and a scope whitelist."""
+        captured: dict[str, object] = {}
+
+        class FakeAsyncClient:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                _ = args, kwargs
+
+            async def __aenter__(self) -> "FakeAsyncClient":
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                _ = args
+
+            async def post(
+                self, url: str, *, json: dict[str, object], **kwargs: object
+            ) -> httpx.Response:
+                captured.update(json)
+                return httpx.Response(
+                    200,
+                    json={"client_id": "dcr-client", "client_secret": None},
+                    request=httpx.Request("POST", url),
+                )
+
+        async def fake_validate_oauth_endpoint(endpoint: str) -> None:
+            _ = endpoint
+
+        monkeypatch.setattr(
+            integration_service_module.httpx, "AsyncClient", FakeAsyncClient
+        )
+        monkeypatch.setattr(
+            integration_service_module,
+            "validate_oauth_endpoint_resolves_public_async",
+            fake_validate_oauth_endpoint,
+        )
+
+        result = await integration_service._perform_mcp_dynamic_registration(
+            registration_endpoint="https://auth.example.test/oauth/register",
+            client_name="Test MCP",
+            token_auth_method="none",
+            requested_scopes=["read", "offline_access"],
+        )
+
+        assert result.client_id == "dcr-client"
+        assert captured["grant_types"] == ["authorization_code", "refresh_token"]
+        assert captured["scope"] == "read offline_access"
+
+    async def test_mcp_dcr_payload_omits_scope_when_empty(
+        self,
+        integration_service: IntegrationService,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Custom MCP DCR omits the scope key when nothing is requested."""
+        captured: dict[str, object] = {}
+
+        class FakeAsyncClient:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                _ = args, kwargs
+
+            async def __aenter__(self) -> "FakeAsyncClient":
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                _ = args
+
+            async def post(
+                self, url: str, *, json: dict[str, object], **kwargs: object
+            ) -> httpx.Response:
+                captured.update(json)
+                return httpx.Response(
+                    200,
+                    json={"client_id": "dcr-client"},
+                    request=httpx.Request("POST", url),
+                )
+
+        async def fake_validate_oauth_endpoint(endpoint: str) -> None:
+            _ = endpoint
+
+        monkeypatch.setattr(
+            integration_service_module.httpx, "AsyncClient", FakeAsyncClient
+        )
+        monkeypatch.setattr(
+            integration_service_module,
+            "validate_oauth_endpoint_resolves_public_async",
+            fake_validate_oauth_endpoint,
+        )
+
+        await integration_service._perform_mcp_dynamic_registration(
+            registration_endpoint="https://auth.example.test/oauth/register",
+            client_name="Test MCP",
+            token_auth_method=None,
+            requested_scopes=[],
+        )
+
+        assert "scope" not in captured
+        assert captured["grant_types"] == ["authorization_code", "refresh_token"]
+
+    def test_build_dcr_payload_advertises_refresh_token_grant(self) -> None:
+        """The shared provider-class DCR builder advertises refresh_token too."""
+        payload = build_dcr_payload(
+            client_name="Provider",
+            redirect_uris=["https://app.test/callback"],
+        )
+        assert payload["grant_types"] == ["authorization_code", "refresh_token"]
+        assert "token_endpoint_auth_method" not in payload
+        assert "scope" not in payload
+        payload_with_method = build_dcr_payload(
+            client_name="Provider",
+            redirect_uris=["https://app.test/callback"],
+            token_endpoint_auth_method="none",
+        )
+        assert payload_with_method["token_endpoint_auth_method"] == "none"
+
+    @pytest.mark.parametrize(
+        ("response_json", "expected_downgraded", "expected_grant_types"),
+        [
+            # AS dropped refresh_token from what we requested.
+            (
+                {
+                    "client_id": "dcr-client",
+                    "grant_types": ["authorization_code"],
+                    "scope": "read",
+                },
+                True,
+                ["authorization_code"],
+            ),
+            # AS echoed both grants back.
+            (
+                {
+                    "client_id": "dcr-client",
+                    "grant_types": ["authorization_code", "refresh_token"],
+                },
+                False,
+                ["authorization_code", "refresh_token"],
+            ),
+            # AS omitted grant_types entirely: no downgrade inferred.
+            ({"client_id": "dcr-client"}, False, []),
+        ],
+    )
+    async def test_mcp_dcr_logs_registered_grant_types_and_downgrade(
+        self,
+        integration_service: IntegrationService,
+        monkeypatch: pytest.MonkeyPatch,
+        response_json: dict[str, object],
+        expected_downgraded: bool,
+        expected_grant_types: list[str],
+    ) -> None:
+        """Registration success log reports echoed metadata and downgrade flag."""
+
+        class FakeAsyncClient:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                _ = args, kwargs
+
+            async def __aenter__(self) -> "FakeAsyncClient":
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                _ = args
+
+            async def post(
+                self, url: str, *, json: dict[str, object], **kwargs: object
+            ) -> httpx.Response:
+                _ = json, kwargs
+                return httpx.Response(
+                    200, json=response_json, request=httpx.Request("POST", url)
+                )
+
+        async def fake_validate_oauth_endpoint(endpoint: str) -> None:
+            _ = endpoint
+
+        monkeypatch.setattr(
+            integration_service_module.httpx, "AsyncClient", FakeAsyncClient
+        )
+        monkeypatch.setattr(
+            integration_service_module,
+            "validate_oauth_endpoint_resolves_public_async",
+            fake_validate_oauth_endpoint,
+        )
+
+        logged: list[tuple[str, dict[str, object]]] = []
+        monkeypatch.setattr(
+            integration_service.logger,
+            "info",
+            lambda msg, **kwargs: logged.append((msg, kwargs)),
+        )
+
+        await integration_service._perform_mcp_dynamic_registration(
+            registration_endpoint="https://auth.example.test/oauth/register",
+            client_name="Test MCP",
+            token_auth_method="none",
+            requested_scopes=["read", "offline_access"],
+        )
+
+        reg_logs = [
+            kw for msg, kw in logged if msg == "Registered custom MCP OAuth client"
+        ]
+        assert len(reg_logs) == 1
+        assert reg_logs[0]["registration_endpoint_host"] == "auth.example.test"
+        assert reg_logs[0]["registered_grant_types"] == expected_grant_types
+        assert reg_logs[0]["grant_types_downgraded"] is expected_downgraded
+        assert reg_logs[0]["registered_scope"] == response_json.get("scope")
+        # Secrets must never appear in the log.
+        assert "client_id" not in reg_logs[0]
+        assert "client_secret" not in reg_logs[0]
+
     async def test_generic_mcp_discovery_rejects_private_metadata_hosts(
         self,
         integration_service: IntegrationService,
@@ -3763,6 +4037,109 @@ class TestMCPProviderOAuth:
         assert "10.0.0.10" not in message
         assert "private" not in message.lower()
 
+    async def _run_authorize_scope_case(
+        self,
+        *,
+        integration_service: IntegrationService,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        provider_id: str,
+        requested_scopes: list[str],
+    ) -> dict[str, object]:
+        """Drive authorize and return the create_authorization_url kwargs."""
+        assert integration_service.role.user_id is not None
+        session.add(
+            User(
+                id=integration_service.role.user_id,
+                email=f"mcp-scope-{uuid.uuid4()}@example.com",
+                hashed_password="test_password",
+                is_active=True,
+                is_verified=True,
+                is_superuser=False,
+                last_login_at=None,
+            )
+        )
+        await session.flush()
+
+        provider_key = ProviderKey(
+            id=provider_id, grant_type=OAuthGrantType.AUTHORIZATION_CODE
+        )
+        oauth_integration = await integration_service.store_provider_config(
+            provider_key=provider_key,
+            client_id="scope-client",
+            authorization_endpoint="https://auth.example.test/oauth/authorize",
+            token_endpoint="https://auth.example.test/oauth/token",
+        )
+        await session.commit()
+
+        captured: dict[str, object] = {}
+
+        class FakeOAuthClient:
+            def __init__(self, **kwargs: object) -> None:
+                _ = kwargs
+
+            def create_authorization_url(
+                self, authorization_endpoint: str, **kwargs: object
+            ) -> tuple[str, str]:
+                captured.update(kwargs)
+                state = kwargs["state"]
+                return f"{authorization_endpoint}?state={state}", str(state)
+
+        monkeypatch.setattr(
+            integration_service_module, "AsyncOAuth2Client", FakeOAuthClient
+        )
+
+        await integration_service._start_custom_mcp_oauth_authorization(
+            integration=oauth_integration,
+            server_uri="https://mcp.example.test/mcp",
+            endpoints=integration_service_module.MCPOAuthDiscoveryEndpoints(
+                authorization_endpoint="https://auth.example.test/oauth/authorize",
+                token_endpoint="https://auth.example.test/oauth/token",
+                token_methods=["none"],
+                registration_endpoint=None,
+                resource="https://mcp.example.test/mcp",
+            ),
+            registration=integration_service_module.MCPOAuthRegistrationResult(
+                client_id="scope-client",
+                client_secret=None,
+                auth_method=None,
+            ),
+            requested_scopes=requested_scopes,
+        )
+        return captured
+
+    async def test_authorize_url_includes_offline_access_when_advertised(
+        self,
+        integration_service: IntegrationService,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The authorize URL carries the requested scopes when non-empty."""
+        captured = await self._run_authorize_scope_case(
+            integration_service=integration_service,
+            session=session,
+            monkeypatch=monkeypatch,
+            provider_id="custom_mcp_scope_offline",
+            requested_scopes=["read", "offline_access"],
+        )
+        assert captured["scope"] == "read offline_access"
+
+    async def test_authorize_url_omits_scope_when_nothing_requested(
+        self,
+        integration_service: IntegrationService,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """No scope param is sent when there is nothing to request."""
+        captured = await self._run_authorize_scope_case(
+            integration_service=integration_service,
+            session=session,
+            monkeypatch=monkeypatch,
+            provider_id="custom_mcp_scope_empty",
+            requested_scopes=[],
+        )
+        assert "scope" not in captured
+
     async def test_generic_mcp_callback_uses_registered_token_auth_method(
         self,
         integration_service: IntegrationService,
@@ -3863,6 +4240,7 @@ class TestMCPProviderOAuth:
                 client_secret="registered-secret",
                 auth_method="client_secret_post",
             ),
+            requested_scopes=[],
         )
         state_id = uuid.UUID(
             parse_qs(urlparse(oauth_connect.auth_url).query)["state"][0]
@@ -3890,6 +4268,130 @@ class TestMCPProviderOAuth:
         )
         # Persisted so refresh keeps using the registered method.
         assert stored.token_endpoint_auth_method == "client_secret_post"
+
+    async def test_generic_mcp_callback_logs_granted_scope(
+        self,
+        integration_service: IntegrationService,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The code-exchange log reports the granted scope from the token response."""
+        assert integration_service.role.user_id is not None
+        session.add(
+            User(
+                id=integration_service.role.user_id,
+                email=f"mcp-callback-scope-{uuid.uuid4()}@example.com",
+                hashed_password="test_password",
+                is_active=True,
+                is_verified=True,
+                is_superuser=False,
+                last_login_at=None,
+            )
+        )
+        await session.flush()
+
+        provider_key = ProviderKey(
+            id="custom_mcp_callback_scope",
+            grant_type=OAuthGrantType.AUTHORIZATION_CODE,
+        )
+        oauth_integration = await integration_service.store_provider_config(
+            provider_key=provider_key,
+            client_id="callback-scope-client",
+            authorization_endpoint="https://auth.example.test/oauth/authorize",
+            token_endpoint="https://auth.example.test/oauth/token",
+        )
+        session.add(
+            MCPIntegration(
+                workspace_id=integration_service.workspace_id,
+                name="Callback Scope MCP",
+                slug="callback-scope-mcp",
+                server_type="http",
+                server_uri="https://mcp.example.test/mcp",
+                auth_type=MCPAuthType.OAUTH2,
+                oauth_integration_id=oauth_integration.id,
+            )
+        )
+        await session.commit()
+
+        class FakeOAuthClient:
+            def __init__(self, **kwargs: object) -> None:
+                _ = kwargs
+
+            def create_authorization_url(
+                self, authorization_endpoint: str, **kwargs: object
+            ) -> tuple[str, str]:
+                state = kwargs["state"]
+                return f"{authorization_endpoint}?state={state}", str(state)
+
+            async def fetch_token(
+                self, *args: object, **kwargs: object
+            ) -> dict[str, object]:
+                _ = args, kwargs
+                return {
+                    "access_token": "callback-access-token",
+                    "refresh_token": "callback-refresh-token",
+                    "expires_in": 3600,
+                    "scope": "read offline_access",
+                }
+
+        async def fake_validate_oauth_endpoint(endpoint: str) -> None:
+            _ = endpoint
+
+        monkeypatch.setattr(
+            integration_service_module, "AsyncOAuth2Client", FakeOAuthClient
+        )
+        monkeypatch.setattr(
+            integration_service_module,
+            "validate_oauth_endpoint_resolves_public_async",
+            fake_validate_oauth_endpoint,
+        )
+
+        oauth_connect = await integration_service._start_custom_mcp_oauth_authorization(
+            integration=oauth_integration,
+            server_uri="https://mcp.example.test/mcp",
+            endpoints=integration_service_module.MCPOAuthDiscoveryEndpoints(
+                authorization_endpoint="https://auth.example.test/oauth/authorize",
+                token_endpoint="https://auth.example.test/oauth/token",
+                token_methods=["none"],
+                registration_endpoint=None,
+                resource="https://mcp.example.test/mcp",
+            ),
+            registration=integration_service_module.MCPOAuthRegistrationResult(
+                client_id="callback-scope-client",
+                client_secret=None,
+                auth_method=None,
+            ),
+            requested_scopes=["read", "offline_access"],
+        )
+        state_id = uuid.UUID(
+            parse_qs(urlparse(oauth_connect.auth_url).query)["state"][0]
+        )
+        oauth_state = await session.get(OAuthStateDB, state_id)
+        assert oauth_state is not None
+
+        logged: list[tuple[str, dict[str, object]]] = []
+        monkeypatch.setattr(
+            integration_service.logger,
+            "info",
+            lambda msg, **kwargs: logged.append((msg, kwargs)),
+        )
+
+        await integration_service.complete_mcp_oauth_discovery_callback(
+            provider_id=provider_key.id,
+            code="auth-code",
+            state=str(state_id),
+            code_verifier=oauth_state.code_verifier,
+        )
+
+        callback_logs = [
+            kw
+            for msg, kw in logged
+            if msg == "Completed custom MCP OAuth authorization"
+        ]
+        assert len(callback_logs) == 1
+        assert callback_logs[0]["granted_scope"] == "read offline_access"
+        assert callback_logs[0]["has_refresh_token"] is True
+        assert callback_logs[0]["expires_in"] == 3600
 
     async def test_generic_mcp_refresh_uses_persisted_token_auth_method(
         self,
@@ -3979,6 +4481,98 @@ class TestMCPProviderOAuth:
         assert FakeOAuthClient.init_calls[-1]["token_endpoint_auth_method"] == (
             "client_secret_basic"
         )
+
+    @pytest.mark.parametrize(
+        ("returned_refresh_token", "expected_rotated"),
+        [
+            ("rotated-refresh-token", True),
+            ("refresh-token", False),
+            (None, False),
+        ],
+    )
+    async def test_generic_mcp_refresh_detects_rotation_in_log(
+        self,
+        integration_service: IntegrationService,
+        session: AsyncSession,
+        monkeypatch: pytest.MonkeyPatch,
+        returned_refresh_token: str | None,
+        expected_rotated: bool,
+    ) -> None:
+        """Refresh success log reports rotation by comparing plaintext tokens."""
+        provider_key = ProviderKey(
+            id=f"custom_mcp_rotation_{uuid.uuid4().hex}",
+            grant_type=OAuthGrantType.AUTHORIZATION_CODE,
+        )
+        integration = await integration_service.store_provider_config(
+            provider_key=provider_key,
+            client_id="rotation-client",
+            authorization_endpoint="https://auth.example.test/oauth/authorize",
+            token_endpoint="https://auth.example.test/oauth/token",
+        )
+        session.add(
+            MCPIntegration(
+                workspace_id=integration_service.workspace_id,
+                name="Rotation MCP",
+                slug=f"rotation-mcp-{uuid.uuid4().hex}",
+                server_type="http",
+                server_uri="https://mcp.example.test/mcp",
+                auth_type=MCPAuthType.OAUTH2,
+                oauth_integration_id=integration.id,
+            )
+        )
+        await session.commit()
+
+        token_body: dict[str, object] = {
+            "access_token": "rotated-access-token",
+            "expires_in": 1800,
+            "scope": "read",
+        }
+        if returned_refresh_token is not None:
+            token_body["refresh_token"] = returned_refresh_token
+
+        class FakeOAuthClient:
+            def __init__(self, **kwargs: object) -> None:
+                _ = kwargs
+
+            async def refresh_token(
+                self, *args: object, **kwargs: object
+            ) -> dict[str, object]:
+                _ = args, kwargs
+                return token_body
+
+        async def fake_validate_oauth_endpoint(endpoint: str) -> None:
+            _ = endpoint
+
+        monkeypatch.setattr(
+            integration_service_module, "AsyncOAuth2Client", FakeOAuthClient
+        )
+        monkeypatch.setattr(
+            integration_service_module,
+            "validate_oauth_endpoint_resolves_public_async",
+            fake_validate_oauth_endpoint,
+        )
+
+        logged: list[tuple[str, dict[str, object]]] = []
+        real_info = integration_service.logger.info
+
+        def capture_info(msg: str, **kwargs: object) -> None:
+            logged.append((msg, kwargs))
+            _ = real_info
+
+        monkeypatch.setattr(integration_service.logger, "info", capture_info)
+
+        await integration_service._refresh_custom_mcp_integration(
+            integration=integration,
+            refresh_token="refresh-token",
+        )
+
+        refresh_logs = [
+            kw for msg, kw in logged if msg == "Refreshed MCP OAuth integration"
+        ]
+        assert len(refresh_logs) == 1
+        assert refresh_logs[0]["refresh_token_rotated"] is expected_rotated
+        assert refresh_logs[0]["expires_in"] == 1800
+        assert refresh_logs[0]["granted_scope"] == "read"
 
     async def test_generic_mcp_refresh_rejects_private_token_endpoint_resolution(
         self,

@@ -19,10 +19,12 @@ class OAuthServerMetadata(BaseModel):
     token_endpoint: str | None = None
     registration_endpoint: str | None = None
     token_endpoint_auth_methods_supported: list[str] = Field(default_factory=list)
+    scopes_supported: list[str] = Field(default_factory=list)
 
     @field_validator(
         "authorization_servers",
         "token_endpoint_auth_methods_supported",
+        "scopes_supported",
         mode="before",
     )
     @classmethod
@@ -64,6 +66,18 @@ class DCRResponse(BaseModel):
     client_id: str = Field(min_length=1)
     client_secret: str | None = None
     token_endpoint_auth_method: str | None = None
+    # RFC 7591 echoes the final registered metadata, incl. AS modifications.
+    grant_types: list[str] = Field(default_factory=list)
+    scope: str | None = None
+
+    @field_validator("grant_types", mode="before")
+    @classmethod
+    def _only_strings(cls, value: object) -> list[str]:
+        return (
+            [item for item in value if isinstance(item, str)]
+            if isinstance(value, list)
+            else []
+        )
 
     @field_validator("client_id")
     @classmethod
@@ -73,7 +87,9 @@ class DCRResponse(BaseModel):
             raise ValueError("Dynamic client registration did not return client_id")
         return client_id
 
-    @field_validator("client_secret", "token_endpoint_auth_method", mode="before")
+    @field_validator(
+        "client_secret", "token_endpoint_auth_method", "scope", mode="before"
+    )
     @classmethod
     def _optional_string(cls, value: object) -> str | None:
         return value if isinstance(value, str) and value else None
