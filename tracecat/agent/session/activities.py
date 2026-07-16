@@ -13,15 +13,40 @@ from typing import Any
 from pydantic import BaseModel, Field
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
+from tracecat_ee.agent.activities import (
+    AgentActivities,
+    BuildAgentScopeToolDefsArgs,
+    BuildAgentToolDefsArgs,
+    BuildToolDefsResult,
+)
 
 from tracecat.agent.common.stream_types import HarnessType, UnifiedStreamEvent
 from tracecat.agent.executor.schemas import ToolExecutionResult
+from tracecat.agent.preset.activities import (
+    ResolveAgentPresetConfigActivityInput,
+    ResolveAgentsConfigActivityInput,
+    resolve_agent_preset_config_activity,
+    resolve_agents_config_activity,
+    resolve_custom_model_provider_config_activity,
+)
+from tracecat.agent.preset.resolver import (
+    ResolvedAgentsRuntimeConfig,
+    ResolvedSubagentConfig,
+)
+from tracecat.agent.schemas import ToolFilters
 from tracecat.agent.session.schemas import AgentSessionCreate
 from tracecat.agent.session.service import AgentSessionService
 from tracecat.agent.session.types import AgentSessionEntity
 from tracecat.agent.stream.artifacts import artifact_stream_event
 from tracecat.agent.stream.connector import AgentStream
-from tracecat.agent.subagents import ResolvedAgentsConfig
+from tracecat.agent.subagents import (
+    AgentSubagentsConfig,
+    ResolvedAgentsConfig,
+    has_manual_tool_approvals,
+)
+from tracecat.agent.tokens import InternalToolContext
+from tracecat.agent.types import AgentConfig
+from tracecat.agent.workflow_config import agent_config_from_payload
 from tracecat.artifacts.bindings import artifact_side_effects_for_tool_result
 from tracecat.artifacts.resolution import resolve_artifact_side_effects
 from tracecat.auth.types import Role
@@ -29,6 +54,8 @@ from tracecat.chat.schemas import ChatMessage
 from tracecat.contexts import ctx_role
 from tracecat.logger import logger
 from tracecat.storage.object import StoredObject, retrieve_stored_object
+
+ROOT_AGENT_SCOPE = "root"
 
 
 class CreateSessionInput(BaseModel):
@@ -110,6 +137,43 @@ class LoadSessionResult(BaseModel):
     error: str | None = None
 
 
+class PrepareTurnInput(BaseModel):
+    """Inputs for the fused durable-agent pre-executor phase."""
+
+    role: Role
+    session_id: uuid.UUID
+    user_prompt: str
+    config: AgentConfig | None = None
+    preset_slug: str | None = None
+    preset_version: int | None = None
+    title: str = "New Chat"
+    entity_type: AgentSessionEntity
+    entity_id: uuid.UUID
+    tools: list[str] | None = None
+    agent_preset_id: uuid.UUID | None = None
+    agent_preset_version_id: uuid.UUID | None = None
+    harness_type: HarnessType = HarnessType.CLAUDE_CODE
+    continue_existing_session: bool = False
+    curr_run_id: uuid.UUID
+
+
+class PreparedSubagentScope(BaseModel):
+    """Resolved subagent metadata and its compiled tool scope."""
+
+    resolved: ResolvedSubagentConfig
+    config: AgentConfig
+    build_result: BuildToolDefsResult
+
+
+class PrepareTurnResult(BaseModel):
+    """Composite result for executor dispatch after one activity roundtrip."""
+
+    config: AgentConfig
+    load_result: LoadSessionResult
+    root_build_result: BuildToolDefsResult
+    subagents: list[PreparedSubagentScope]
+
+
 class LoadSessionMessagesInput(BaseModel):
     """Input for load_session_messages_activity."""
 
@@ -124,19 +188,25 @@ class LoadSessionMessagesResult(BaseModel):
     error: str | None = None
 
 
-@activity.defn
-async def create_session_activity(input: CreateSessionInput) -> CreateSessionResult:
-    """Create or get an existing agent session in the database.
+def _session_create_args(input: CreateSessionInput) -> AgentSessionCreate:
+    return AgentSessionCreate(
+        id=input.session_id,
+        title=input.title,
+        created_by=input.created_by,
+        entity_type=input.entity_type,
+        entity_id=input.entity_id,
+        tools=input.tools,
+        agent_preset_id=input.agent_preset_id,
+        agent_preset_version_id=input.agent_preset_version_id,
+        harness_type=input.harness_type,
+    )
 
-    This is called at the start of an agent workflow to establish
-    the session record that will track the agent's execution.
-    Idempotent - safe to call multiple times for the same session_id.
 
-    If curr_run_id is provided, it will be set on the session to enable
-    approval submission to locate the running workflow.
-    """
-    ctx_role.set(input.role)
-
+async def _create_or_update_session(
+    input: CreateSessionInput,
+    *,
+    session_already_loaded: bool = False,
+) -> CreateSessionResult:
     try:
         async with AgentSessionService.with_session(role=input.role) as service:
             if input.require_existing:
@@ -147,19 +217,21 @@ async def create_session_activity(input: CreateSessionInput) -> CreateSessionRes
                         non_retryable=True,
                     )
                 created = False
+            elif session_already_loaded:
+                # The fused prepare path has already loaded this session. Avoid
+                # entering the create-or-get path (and therefore any create
+                # write) while retaining the per-turn side effects below.
+                agent_session = await service.get_session(input.session_id)
+                if agent_session is None:
+                    agent_session, created = await service.get_or_create_session(
+                        _session_create_args(input),
+                        agents_binding=input.agents_binding,
+                    )
+                else:
+                    created = False
             else:
                 agent_session, created = await service.get_or_create_session(
-                    AgentSessionCreate(
-                        id=input.session_id,
-                        title=input.title,
-                        created_by=input.created_by,
-                        entity_type=input.entity_type,
-                        entity_id=input.entity_id,
-                        tools=input.tools,
-                        agent_preset_id=input.agent_preset_id,
-                        agent_preset_version_id=input.agent_preset_version_id,
-                        harness_type=input.harness_type,
-                    ),
+                    _session_create_args(input),
                     agents_binding=input.agents_binding,
                 )
 
@@ -263,6 +335,21 @@ async def create_session_activity(input: CreateSessionInput) -> CreateSessionRes
 
 
 @activity.defn
+async def create_session_activity(input: CreateSessionInput) -> CreateSessionResult:
+    """Create or get an existing agent session in the database.
+
+    This is called at the start of an agent workflow to establish
+    the session record that will track the agent's execution.
+    Idempotent - safe to call multiple times for the same session_id.
+
+    If curr_run_id is provided, it will be set on the session to enable
+    approval submission to locate the running workflow.
+    """
+    ctx_role.set(input.role)
+    return await _create_or_update_session(input)
+
+
+@activity.defn
 async def load_session_activity(input: LoadSessionInput) -> LoadSessionResult:
     """Load lightweight agent session resume metadata.
 
@@ -326,6 +413,260 @@ async def load_session_activity(input: LoadSessionInput) -> LoadSessionResult:
     except Exception as e:
         logger.error("Failed to load agent session", error=str(e))
         return LoadSessionResult(found=False, error=str(e))
+
+
+def agents_config_from_binding(
+    binding: ResolvedAgentsConfig,
+) -> AgentSubagentsConfig:
+    """Convert a persisted binding to the resolver's input shape."""
+    return AgentSubagentsConfig.model_validate(binding.model_dump(mode="json"))
+
+
+def preserved_agents_binding(
+    load_result: LoadSessionResult,
+) -> ResolvedAgentsConfig | None:
+    """Return the stable resumed topology represented by session metadata."""
+    if not load_result.found:
+        return None
+    if load_result.agents_binding is not None:
+        return load_result.agents_binding
+    if load_result.has_resume_state:
+        return ResolvedAgentsConfig()
+    return None
+
+
+async def _apply_custom_model_provider_config(
+    role: Role,
+    config: AgentConfig,
+) -> None:
+    if config.model_provider != "custom-model-provider":
+        return
+    result = await resolve_custom_model_provider_config_activity(
+        role,
+        config.catalog_id,
+    )
+    config.base_url = result.base_url
+    config.passthrough = result.passthrough
+    if result.model_name:
+        config.model_name = result.model_name
+    logger.info(
+        "Applied custom model provider runtime config",
+        passthrough=config.passthrough,
+        has_model_name_override=result.model_name is not None,
+        has_base_url=bool(config.base_url),
+    )
+
+
+async def _resolve_prepare_config(input: PrepareTurnInput) -> AgentConfig:
+    if input.preset_slug:
+        activity_input = (
+            ResolveAgentPresetConfigActivityInput(
+                role=input.role,
+                preset_version_id=input.agent_preset_version_id,
+            )
+            if input.agent_preset_version_id is not None
+            else ResolveAgentPresetConfigActivityInput(
+                role=input.role,
+                preset_slug=input.preset_slug,
+                preset_version=input.preset_version,
+            )
+        )
+        preset_config_payload = await resolve_agent_preset_config_activity(
+            activity_input
+        )
+        config = agent_config_from_payload(preset_config_payload)
+        if override_config := input.config:
+            if override_config.actions:
+                config.actions = override_config.actions
+            if override_config.instructions:
+                if config.instructions:
+                    config.instructions = "\n".join(
+                        [config.instructions, override_config.instructions]
+                    )
+                else:
+                    config.instructions = override_config.instructions
+    else:
+        if input.config is None:
+            raise ApplicationError(
+                "Config must be provided if preset_slug is not set",
+                non_retryable=True,
+            )
+        config = input.config
+
+    await _apply_custom_model_provider_config(input.role, config)
+    return config
+
+
+async def _resolve_prepare_agents_config(
+    input: PrepareTurnInput,
+    config: AgentConfig,
+    *,
+    agents: AgentSubagentsConfig | None = None,
+    follow_latest_versions: bool | None = None,
+) -> ResolvedAgentsRuntimeConfig:
+    agents_config = agents if agents is not None else config.agents
+    if not agents_config.enabled:
+        return ResolvedAgentsRuntimeConfig()
+    if not agents_config.subagents:
+        return ResolvedAgentsRuntimeConfig(enabled=True)
+    return await resolve_agents_config_activity(
+        ResolveAgentsConfigActivityInput(
+            role=input.role,
+            agents=agents_config,
+            parent_preset_id=input.agent_preset_id,
+            parent_slug=input.preset_slug,
+            follow_latest_versions=follow_latest_versions,
+        )
+    )
+
+
+def _scope_tool_defs_args(
+    *,
+    scope: str,
+    config: AgentConfig,
+    internal_tool_context: InternalToolContext | None = None,
+    fail_on_mcp_discovery_error: bool = False,
+) -> BuildAgentScopeToolDefsArgs:
+    return BuildAgentScopeToolDefsArgs(
+        scope=scope,
+        tool_filters=ToolFilters(
+            namespaces=config.namespaces,
+            actions=config.actions,
+        ),
+        tool_approvals=config.tool_approvals,
+        mcp_servers=config.mcp_servers,
+        internal_tool_context=internal_tool_context,
+        fail_on_mcp_discovery_error=fail_on_mcp_discovery_error,
+    )
+
+
+def _apply_tool_approvals(
+    config: AgentConfig,
+    build_result: BuildToolDefsResult,
+) -> None:
+    if build_result.tool_approvals is not None:
+        config.tool_approvals = build_result.tool_approvals
+
+
+@activity.defn
+async def prepare_turn_activity(input: PrepareTurnInput) -> PrepareTurnResult:
+    """Resolve and persist everything needed before executor dispatch."""
+    ctx_role.set(input.role)
+
+    config = await _resolve_prepare_config(input)
+    load_result = await load_session_activity(
+        LoadSessionInput(role=input.role, session_id=input.session_id)
+    )
+    if binding := preserved_agents_binding(load_result):
+        agents_result = await _resolve_prepare_agents_config(
+            input,
+            config,
+            agents=agents_config_from_binding(binding),
+            follow_latest_versions=False,
+        )
+    else:
+        agents_result = await _resolve_prepare_agents_config(input, config)
+
+    create_result = await _create_or_update_session(
+        CreateSessionInput(
+            role=input.role,
+            session_id=input.session_id,
+            require_existing=input.continue_existing_session,
+            title=input.title,
+            created_by=input.role.user_id,
+            entity_type=input.entity_type,
+            entity_id=input.entity_id,
+            tools=input.tools,
+            agent_preset_id=input.agent_preset_id,
+            agent_preset_version_id=input.agent_preset_version_id,
+            agents_binding=agents_result.to_agents_binding(),
+            harness_type=input.harness_type,
+            curr_run_id=input.curr_run_id,
+            initial_user_prompt=input.user_prompt,
+        ),
+        session_already_loaded=load_result.found,
+    )
+    if not create_result.success:
+        raise ApplicationError(
+            f"Failed to create agent session: {create_result.error}",
+            non_retryable=True,
+        )
+
+    internal_tool_context = (
+        InternalToolContext(
+            preset_id=input.entity_id,
+            entity_type="agent_preset_builder",
+        )
+        if input.entity_type == AgentSessionEntity.AGENT_PRESET_BUILDER
+        else None
+    )
+    scope_args = [
+        _scope_tool_defs_args(
+            scope=ROOT_AGENT_SCOPE,
+            config=config,
+            internal_tool_context=internal_tool_context,
+        )
+    ]
+    prepared_subagents: list[tuple[ResolvedSubagentConfig, AgentConfig]] = []
+    for resolved_subagent in agents_result.subagents:
+        child_config = agent_config_from_payload(resolved_subagent.config)
+        if has_manual_tool_approvals(child_config.tool_approvals):
+            raise ApplicationError(
+                f"Subagent preset '{resolved_subagent.binding.preset}' uses manual approvals, "
+                "which are not supported for subagents yet.",
+                non_retryable=True,
+            )
+        await _apply_custom_model_provider_config(input.role, child_config)
+        prepared_subagents.append((resolved_subagent, child_config))
+        scope_args.append(
+            _scope_tool_defs_args(
+                scope=resolved_subagent.alias,
+                config=child_config,
+                fail_on_mcp_discovery_error=True,
+            )
+        )
+
+    build_result = await AgentActivities().build_agent_tool_definitions(
+        BuildAgentToolDefsArgs(role=input.role, scopes=scope_args)
+    )
+    root_build_result = build_result.scopes.get(ROOT_AGENT_SCOPE)
+    if root_build_result is None:
+        raise ApplicationError(
+            "Batched agent tool compilation did not return the root scope",
+            non_retryable=True,
+        )
+    _apply_tool_approvals(config, root_build_result)
+
+    result_subagents: list[PreparedSubagentScope] = []
+    for resolved_subagent, child_config in prepared_subagents:
+        child_build_result = build_result.scopes.get(resolved_subagent.alias)
+        if child_build_result is None:
+            raise ApplicationError(
+                "Batched agent tool compilation did not return scope "
+                f"'{resolved_subagent.alias}'",
+                non_retryable=True,
+            )
+        if has_manual_tool_approvals(child_build_result.tool_approvals):
+            raise ApplicationError(
+                f"Subagent preset '{resolved_subagent.binding.preset}' uses manual approvals, "
+                "which are not supported for subagents yet.",
+                non_retryable=True,
+            )
+        _apply_tool_approvals(child_config, child_build_result)
+        result_subagents.append(
+            PreparedSubagentScope(
+                resolved=resolved_subagent,
+                config=child_config,
+                build_result=child_build_result,
+            )
+        )
+
+    return PrepareTurnResult(
+        config=config,
+        load_result=load_result,
+        root_build_result=root_build_result,
+        subagents=result_subagents,
+    )
 
 
 @activity.defn
@@ -478,6 +819,7 @@ def get_session_activities() -> list:
     """Get all session-related activities for worker registration."""
     return [
         create_session_activity,
+        prepare_turn_activity,
         load_session_activity,
         load_session_messages_activity,
         reconcile_tool_results_activity,

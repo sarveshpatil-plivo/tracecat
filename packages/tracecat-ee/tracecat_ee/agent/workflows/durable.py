@@ -68,11 +68,14 @@ with workflow.unsafe.imports_passed_through():
         LoadSessionMessagesInput,
         LoadSessionResult,
         PendingToolResult,
+        PrepareTurnInput,
+        PrepareTurnResult,
         ReconcileToolResultsInput,
         create_session_activity,
         finalize_turn_activity,
         load_session_activity,
         load_session_messages_activity,
+        prepare_turn_activity,
         reconcile_tool_results_activity,
     )
     from tracecat.agent.session.types import AgentSessionEntity
@@ -138,6 +141,7 @@ PERSIST_SESSION_ERROR_PATCH = (
 # marker have aged out, then use workflow.deprecate_patch(...) before removing
 # the marker entirely in a later cleanup.
 AGENT_REQUEST_CANCEL_PATCH = "durable-agent-request-cancel-v1"
+FUSED_PREPARE_TURN_PATCH = "durable-agent-fused-prepare-turn-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -866,6 +870,60 @@ class DurableAgentWorkflow:
             llm_routes=llm_routes,
         )
 
+    def _compile_prepared_agent_run(
+        self,
+        prepare_result: PrepareTurnResult,
+        *,
+        internal_tool_context: InternalToolContext | None,
+    ) -> CompiledAgentRun:
+        root_spec = AgentScopeSpec(
+            name=ROOT_AGENT_SCOPE,
+            config=prepare_result.config,
+            internal_tool_context=internal_tool_context,
+        )
+        root_scope = CompiledAgentScope(
+            spec=root_spec,
+            build_result=prepare_result.root_build_result,
+            mcp_auth_token=self._mint_scope_mcp_token(
+                build_result=prepare_result.root_build_result,
+                internal_tool_context=internal_tool_context,
+            ),
+        )
+        compiled_subagents: list[CompiledSubagentScope] = []
+        llm_routes: dict[str, LLMRouteClaim] = {}
+        for prepared_subagent in prepare_result.subagents:
+            route_resolution = _llm_route_for_config(prepared_subagent.config)
+            scoped_route_model = _subagent_litellm_route_model(
+                prepared_subagent.resolved.alias,
+                route_resolution.route_model,
+            )
+            llm_routes[scoped_route_model] = route_resolution.claim
+            scope_spec = AgentScopeSpec(
+                name=prepared_subagent.resolved.alias,
+                config=prepared_subagent.config,
+                fail_on_mcp_discovery_error=True,
+            )
+            compiled_subagents.append(
+                CompiledSubagentScope(
+                    scope=CompiledAgentScope(
+                        spec=scope_spec,
+                        build_result=prepared_subagent.build_result,
+                        mcp_auth_token=self._mint_scope_mcp_token(
+                            build_result=prepared_subagent.build_result,
+                        ),
+                        model_route=scoped_route_model,
+                    ),
+                    resolved=prepared_subagent.resolved,
+                )
+            )
+
+        return CompiledAgentRun(
+            root=root_scope,
+            subagents=compiled_subagents,
+            registry_lock=prepare_result.root_build_result.registry_lock,
+            llm_routes=llm_routes,
+        )
+
     @workflow.run
     async def run(self, args: AgentWorkflowArgs) -> AgentOutput:
         """Run the agent until completion. The agent will call tools until it needs human approval."""
@@ -881,10 +939,43 @@ class DurableAgentWorkflow:
             logger.debug("Starting agent", prompt=args.agent_args.user_prompt)
 
         try:
-            cfg = await self._build_config(args)
+            if workflow.patched(FUSED_PREPARE_TURN_PATCH):
+                curr_run_id = AgentWorkflowID.from_workflow_id(
+                    workflow.info().workflow_id
+                ).session_id
+                prepare_result = await workflow.execute_activity(
+                    prepare_turn_activity,
+                    PrepareTurnInput(
+                        role=self.role,
+                        session_id=self.session_id,
+                        user_prompt=args.agent_args.user_prompt,
+                        config=args.agent_args.config,
+                        preset_slug=args.agent_args.preset_slug,
+                        preset_version=args.agent_args.preset_version,
+                        title=args.title,
+                        entity_type=args.entity_type,
+                        entity_id=args.entity_id,
+                        tools=args.tools,
+                        agent_preset_id=args.agent_preset_id,
+                        agent_preset_version_id=args.agent_preset_version_id,
+                        harness_type=HarnessType(self.harness_type),
+                        continue_existing_session=args.continue_existing_session,
+                        curr_run_id=curr_run_id,
+                    ),
+                    start_to_close_timeout=timedelta(seconds=120),
+                    retry_policy=RETRY_POLICIES["activity:fail_fast"],
+                )
+                cfg = prepare_result.config
+            else:
+                prepare_result = None
+                cfg = await self._build_config(args)
             # Success needs no write: last_error was already cleared at turn
             # start, and last_error is the only persisted run-outcome signal.
-            return await self._run_with_agent_executor(args, cfg)
+            return await self._run_with_agent_executor(
+                args,
+                cfg,
+                prepare_result=prepare_result,
+            )
         except ActivityError as e:
             # Pre-stream failure: persist last_error and stream it (the loopback
             # was not yet wired up to surface it inline).
@@ -1074,7 +1165,11 @@ class DurableAgentWorkflow:
         WorkflowCancelRequest.model_validate(request)
 
     async def _run_with_agent_executor(
-        self, args: AgentWorkflowArgs, cfg: AgentConfig
+        self,
+        args: AgentWorkflowArgs,
+        cfg: AgentConfig,
+        *,
+        prepare_result: PrepareTurnResult | None = None,
     ) -> AgentOutput:
         """Run the agent through the executor activity.
 
@@ -1093,8 +1188,13 @@ class DurableAgentWorkflow:
         curr_run_id = AgentWorkflowID.from_workflow_id(
             workflow.info().workflow_id
         ).session_id
-        load_result: LoadSessionResult | None = None
-        if workflow.patched(PRESERVE_RESUMED_AGENT_BINDINGS_PATCH):
+        load_result: LoadSessionResult | None = (
+            prepare_result.load_result if prepare_result is not None else None
+        )
+        agents_result: ResolvedAgentsRuntimeConfig | None = None
+        if prepare_result is None and workflow.patched(
+            PRESERVE_RESUMED_AGENT_BINDINGS_PATCH
+        ):
             # Load session topology before resolving agents. A resumed session's
             # stored binding is the stable runtime contract, even if the preset
             # now follows a newer child version.
@@ -1113,37 +1213,39 @@ class DurableAgentWorkflow:
                 )
             else:
                 agents_result = await self._resolve_agents_config(args, cfg)
-        else:
+        elif prepare_result is None:
             agents_result = await self._resolve_agents_config(args, cfg)
 
-        # Create or get the AgentSession - idempotent, safe to call on resume
-        # Persist the active workflow token as curr_run_id for approval lookups.
-        create_result = await workflow.execute_activity(
-            create_session_activity,
-            CreateSessionInput(
-                role=self.role,
-                session_id=self.session_id,
-                require_existing=args.continue_existing_session,
-                title=args.title,
-                created_by=self.role.user_id,
-                entity_type=args.entity_type,
-                entity_id=args.entity_id,
-                tools=args.tools,
-                agent_preset_id=args.agent_preset_id,
-                agent_preset_version_id=args.agent_preset_version_id,
-                agents_binding=agents_result.to_agents_binding(),
-                harness_type=HarnessType(self.harness_type),
-                curr_run_id=curr_run_id,
-                initial_user_prompt=args.agent_args.user_prompt,
-            ),
-            start_to_close_timeout=timedelta(seconds=30),
-            retry_policy=RETRY_POLICIES["activity:fail_fast"],
-        )
-        if not create_result.success:
-            raise ApplicationError(
-                f"Failed to create agent session: {create_result.error}",
-                non_retryable=True,
+        if prepare_result is None:
+            assert agents_result is not None
+            # Create or get the AgentSession - idempotent, safe to call on resume
+            # Persist the active workflow token as curr_run_id for approval lookups.
+            create_result = await workflow.execute_activity(
+                create_session_activity,
+                CreateSessionInput(
+                    role=self.role,
+                    session_id=self.session_id,
+                    require_existing=args.continue_existing_session,
+                    title=args.title,
+                    created_by=self.role.user_id,
+                    entity_type=args.entity_type,
+                    entity_id=args.entity_id,
+                    tools=args.tools,
+                    agent_preset_id=args.agent_preset_id,
+                    agent_preset_version_id=args.agent_preset_version_id,
+                    agents_binding=agents_result.to_agents_binding(),
+                    harness_type=HarnessType(self.harness_type),
+                    curr_run_id=curr_run_id,
+                    initial_user_prompt=args.agent_args.user_prompt,
+                ),
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=RETRY_POLICIES["activity:fail_fast"],
             )
+            if not create_result.success:
+                raise ApplicationError(
+                    f"Failed to create agent session: {create_result.error}",
+                    non_retryable=True,
+                )
 
         # Build internal tool context for builder assistant sessions
         internal_tool_context: InternalToolContext | None = None
@@ -1155,11 +1257,19 @@ class DurableAgentWorkflow:
 
         # Resolve root and subagent tool definitions in one activity, while
         # preserving partitioned outputs for scope-specific tokens and tools.
-        compiled_run = await self._compile_agent_run(
-            cfg=cfg,
-            subagents=agents_result.subagents,
-            internal_tool_context=internal_tool_context,
-        )
+        if prepare_result is None:
+            assert agents_result is not None
+            compiled_run = await self._compile_agent_run(
+                cfg=cfg,
+                subagents=agents_result.subagents,
+                internal_tool_context=internal_tool_context,
+            )
+        else:
+            compiled_run = self._compile_prepared_agent_run(
+                prepare_result,
+                internal_tool_context=internal_tool_context,
+            )
+
         root_registry_lock = compiled_run.registry_lock
         allowed_actions = compiled_run.root.tool_definitions
 

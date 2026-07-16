@@ -12,10 +12,12 @@ import pytest
 from temporalio.common import TypedSearchAttributes
 from temporalio.exceptions import ActivityError
 from tracecat_ee.agent.activities import BuildToolDefsArgs, BuildToolDefsResult
+from tracecat_ee.agent.types import AgentWorkflowID
 from tracecat_ee.agent.workflows.durable import (
     BUILD_AGENT_TOOL_DEFINITIONS_PATCH,
     EMIT_PRE_STREAM_SESSION_ERRORS_PATCH,
     FINALIZE_TURN_PATCH,
+    FUSED_PREPARE_TURN_PATCH,
     LOAD_TERMINAL_MESSAGE_HISTORY_PATCH,
     PERSIST_SESSION_ERROR_PATCH,
     UPSERT_TRACECAT_SEARCH_ATTRIBUTES_PATCH,
@@ -30,6 +32,12 @@ from tracecat.agent.executor.activity import AgentExecutorResult
 from tracecat.agent.executor.schemas import ApprovedToolCall
 from tracecat.agent.preset.activities import ResolveAgentPresetConfigActivityInput
 from tracecat.agent.schemas import AgentOutput, RunAgentArgs
+from tracecat.agent.session.activities import (
+    LoadSessionResult,
+    PrepareTurnInput,
+    PrepareTurnResult,
+    prepare_turn_activity,
+)
 from tracecat.agent.session.types import AgentSessionEntity
 from tracecat.agent.types import AgentConfig
 from tracecat.agent.workflow_config import agent_config_to_payload
@@ -207,10 +215,93 @@ async def test_run_skips_search_attribute_upsert_without_patch_marker() -> None:
     # behind patch markers; legacy histories see False for both.
     assert patched_mock.call_args_list == [
         ((UPSERT_TRACECAT_SEARCH_ATTRIBUTES_PATCH,),),
+        ((FUSED_PREPARE_TURN_PATCH,),),
         ((FINALIZE_TURN_PATCH,),),
     ]
     upsert_mock.assert_not_called()
-    run_mock.assert_awaited_once_with(workflow_args, cfg)
+    run_mock.assert_awaited_once_with(
+        workflow_args,
+        cfg,
+        prepare_result=None,
+    )
+    assert result == expected_output
+
+
+@pytest.mark.anyio
+async def test_run_uses_fused_prepare_activity_with_patch_marker() -> None:
+    role = Role(
+        type="user",
+        service_id="tracecat-api",
+        workspace_id=uuid.uuid4(),
+        organization_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        scopes=frozenset({"agent:execute", "secret:read"}),
+    )
+    workflow_args = _build_workflow_args(role)
+    workflow_instance = DurableAgentWorkflow(workflow_args)
+    cfg = cast(Any, workflow_args.agent_args.config)
+    root_build_result = BuildToolDefsResult(
+        tool_definitions={},
+        registry_lock=RegistryLock(origins={}, actions={}),
+    )
+    prepare_result = PrepareTurnResult(
+        config=cfg,
+        load_result=LoadSessionResult(found=False),
+        root_build_result=root_build_result,
+        subagents=[],
+    )
+    expected_output = AgentOutput(
+        output="ok",
+        duration=0.1,
+        session_id=workflow_args.agent_args.session_id,
+    )
+
+    with (
+        patch(
+            "tracecat_ee.agent.workflows.durable.workflow.patched",
+            side_effect=[False, True, False],
+        ) as patched_mock,
+        patch(
+            "tracecat_ee.agent.workflows.durable.workflow.unsafe.is_replaying",
+            return_value=False,
+        ),
+        patch(
+            "tracecat_ee.agent.workflows.durable.workflow.info",
+            return_value=SimpleNamespace(
+                workflow_id=str(AgentWorkflowID(workflow_args.agent_args.session_id))
+            ),
+        ),
+        patch(
+            "tracecat_ee.agent.workflows.durable.workflow.execute_activity",
+            AsyncMock(return_value=prepare_result),
+        ) as execute_activity_mock,
+        patch.object(
+            workflow_instance,
+            "_run_with_agent_executor",
+            AsyncMock(return_value=expected_output),
+        ) as run_mock,
+    ):
+        result = await workflow_instance.run(workflow_args)
+
+    assert patched_mock.call_args_list == [
+        ((UPSERT_TRACECAT_SEARCH_ATTRIBUTES_PATCH,),),
+        ((FUSED_PREPARE_TURN_PATCH,),),
+        ((FINALIZE_TURN_PATCH,),),
+    ]
+    execute_activity_mock.assert_awaited_once()
+    assert execute_activity_mock.await_args is not None
+    activity_fn, activity_input = execute_activity_mock.await_args.args
+    assert activity_fn is prepare_turn_activity
+    assert isinstance(activity_input, PrepareTurnInput)
+    assert activity_input.session_id == workflow_args.agent_args.session_id
+    assert (
+        execute_activity_mock.await_args.kwargs["start_to_close_timeout"].seconds == 120
+    )
+    run_mock.assert_awaited_once_with(
+        workflow_args,
+        cfg,
+        prepare_result=prepare_result,
+    )
     assert result == expected_output
 
 
@@ -241,7 +332,7 @@ async def test_run_skips_activity_error_emission_without_patch_marker() -> None:
     with (
         patch(
             "tracecat_ee.agent.workflows.durable.workflow.patched",
-            side_effect=[False, False, False, False],
+            side_effect=[False, False, False, False, False],
         ) as patched_mock,
         patch(
             "tracecat_ee.agent.workflows.durable.workflow.unsafe.is_replaying",
@@ -268,6 +359,7 @@ async def test_run_skips_activity_error_emission_without_patch_marker() -> None:
     # emit_session_error, preserving the legacy command shape.
     assert patched_mock.call_args_list == [
         ((UPSERT_TRACECAT_SEARCH_ATTRIBUTES_PATCH,),),
+        ((FUSED_PREPARE_TURN_PATCH,),),
         ((EMIT_PRE_STREAM_SESSION_ERRORS_PATCH,),),
         ((PERSIST_SESSION_ERROR_PATCH,),),
         ((FINALIZE_TURN_PATCH,),),
