@@ -1,9 +1,8 @@
 # Plivo tools — integration notes
 
 Declarative Tracecat registry tools for [Plivo](https://www.plivo.com/) messaging and voice.
-Both are thin `core.http_request` wrappers over the Plivo REST API, mirroring the existing
-tool templates in this registry (e.g. `jira/create_issue.yml` for HTTP Basic auth, `abuseipdb/`
-for the simplest shape). Templates under `templates/tools/**` are auto-discovered by the registry
+Both are thin `core.http_request` wrappers over the Plivo REST API. Templates under
+`templates/tools/**` are auto-discovered by the registry
 loader (`tracecat/registry/repository.py::load_template_actions_from_path`, which walks the tree
 for `.yml`/`.yaml`), so no registration step is needed.
 
@@ -16,9 +15,9 @@ for `.yml`/`.yaml`), so no registration step is needed.
 ## Auth
 HTTP Basic: username = Auth ID, password = Auth Token. Both are configured through the `plivo`
 secret (`PLIVO_AUTH_ID`, `PLIVO_AUTH_TOKEN`). The Auth ID also appears in the URL path.
-Get credentials from the Plivo console at https://cx.plivo.com/?utm_source=github&utm_medium=oss&utm_campaign=tracecat
+Get credentials from the [Plivo console](https://cx.plivo.com/?utm_source=github&utm_medium=oss&utm_campaign=tracecat).
 
-## Contract notes (grounded in the Plivo KB)
+## Contract notes
 - Numbers are E.164 (with `+`). `send_message` reaches multiple recipients by joining `dst`
   numbers with `<` (not a comma or array). `src` must not appear in `dst`.
 - `send_message` returns `202 Accepted` with `{message, message_uuid: [...], api_id}`. Success
