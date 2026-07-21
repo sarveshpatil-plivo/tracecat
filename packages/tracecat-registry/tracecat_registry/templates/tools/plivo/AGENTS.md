@@ -26,8 +26,3 @@ Get credentials from the [Plivo console](https://cx.plivo.com/?utm_source=github
   fetches `answer_url`, which must return Plivo answer XML (e.g. `<Response><Speak>...</Speak></Response>`).
 - `type` defaults to `sms` server-side, so it is not sent in the body.
 - `core.http_request` raises on any HTTP status >= 400; 2xx (200/201/202) is treated as success.
-
-## Not covered here
-MMS (`media_urls`/`media_ids`), WhatsApp, delivery/answer webhook signature validation
-(`X-Plivo-Signature-V3`), and inbound message/call handling. These are separate concerns and
-would be follow-up tools.
