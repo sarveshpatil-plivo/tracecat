@@ -193,6 +193,7 @@
               "tools/pagerduty",
               "tools/panther",
               "tools/phishlabs",
+              "tools/plivo",
               "tools/pymongo",
               "tools/rootly",
               "tools/runreveal",
