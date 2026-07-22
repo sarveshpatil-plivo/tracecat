@@ -1,0 +1,32 @@
+type: action
+definition:
+  name: check_verification
+  namespace: tools.plivo
+  title: Check verification
+  description: Validate a Plivo Verify code against its session. Success is in the response body ("session validated successfully"), not the HTTP status, so gate on the returned message.
+  display_group: Plivo
+  doc_url: https://www.plivo.com/docs/verify
+  secrets:
+    - name: plivo
+      keys:
+        - PLIVO_AUTH_ID
+        - PLIVO_AUTH_TOKEN
+  expects:
+    session_uuid:
+      type: str
+      description: The session_uuid returned by send_verification.
+    otp:
+      type: str
+      description: The verification code the user entered.
+  steps:
+    - ref: check_verification
+      action: core.http_request
+      args:
+        url: https://api.plivo.com/v1/Account/${{ SECRETS.plivo.PLIVO_AUTH_ID }}/Verify/Session/${{ inputs.session_uuid }}/
+        method: POST
+        auth:
+          username: ${{ SECRETS.plivo.PLIVO_AUTH_ID }}
+          password: ${{ SECRETS.plivo.PLIVO_AUTH_TOKEN }}
+        payload:
+          otp: ${{ inputs.otp }}
+  returns: ${{ steps.check_verification.result.data }}
