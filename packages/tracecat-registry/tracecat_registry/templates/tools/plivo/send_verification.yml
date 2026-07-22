@@ -1,0 +1,34 @@
+type: action
+definition:
+  name: send_verification
+  namespace: tools.plivo
+  title: Send verification
+  description: Send a phone verification (OTP) code with Plivo Verify. Creates a session and returns its session_uuid; validate the entered code with check_verification.
+  display_group: Plivo
+  doc_url: https://www.plivo.com/docs/verify
+  secrets:
+    - name: plivo
+      keys:
+        - PLIVO_AUTH_ID
+        - PLIVO_AUTH_TOKEN
+  expects:
+    recipient:
+      type: str
+      description: Destination phone number in E.164 format.
+    channel:
+      type: str
+      description: Delivery channel for the code, either "sms" or "voice".
+      default: sms
+  steps:
+    - ref: send_verification
+      action: core.http_request
+      args:
+        url: https://api.plivo.com/v1/Account/${{ SECRETS.plivo.PLIVO_AUTH_ID }}/Verify/Session/
+        method: POST
+        auth:
+          username: ${{ SECRETS.plivo.PLIVO_AUTH_ID }}
+          password: ${{ SECRETS.plivo.PLIVO_AUTH_TOKEN }}
+        payload:
+          recipient: ${{ inputs.recipient }}
+          channel: ${{ inputs.channel }}
+  returns: ${{ steps.send_verification.result.data }}
